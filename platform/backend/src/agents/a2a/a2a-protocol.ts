@@ -92,11 +92,14 @@ export enum A2AProtocolTaskState {
   AuthRequired = "TASK_STATE_AUTH_REQUIRED",
 }
 
-const A2AProtocolTaskStatusSchema = z.object({
+export const A2AProtocolTaskStatusSchema = z.object({
   state: z.enum(A2AProtocolTaskState),
   message: A2AProtocolMessageSchema.optional(),
   timestamp: z.number().optional(),
 });
+export type A2AProtocolTaskStatus = z.infer<
+  typeof A2AProtocolTaskStatusSchema
+>;
 
 export const A2AProtocolTaskSchema = z.object({
   id: z.string(),
@@ -137,4 +140,35 @@ export const A2AProtocolSendMessageResponseSchema = z.object({
 });
 export type A2AProtocolSendMessageResponse = z.infer<
   typeof A2AProtocolSendMessageResponseSchema
+>;
+
+export const A2AProtocolTaskStatusUpdateEventSchema = z.object({
+  taskId: z.string(),
+  contextId: z.string().optional(),
+  status: A2AProtocolTaskStatusSchema,
+  metadata: z.any().optional(),
+});
+export type A2AProtocolTaskStatusUpdateEvent = z.infer<
+  typeof A2AProtocolTaskStatusUpdateEventSchema
+>;
+
+export const A2AProtocolStreamResponseSchema = z
+  .object({
+    task: A2AProtocolTaskSchema.optional(),
+    message: A2AProtocolMessageSchema.optional(),
+    statusUpdate: A2AProtocolTaskStatusUpdateEventSchema.optional(),
+    artifactUpdate: z.any().optional(),
+  })
+  .refine(
+    (response) =>
+      [
+        response.task,
+        response.message,
+        response.statusUpdate,
+        response.artifactUpdate,
+      ].filter(Boolean).length === 1,
+    "A2A stream responses must contain exactly one payload",
+  );
+export type A2AProtocolStreamResponse = z.infer<
+  typeof A2AProtocolStreamResponseSchema
 >;

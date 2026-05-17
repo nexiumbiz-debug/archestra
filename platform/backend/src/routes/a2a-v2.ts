@@ -1,3 +1,4 @@
+import type { FastifyReply } from "fastify";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
 import { z } from "zod";
 import { type A2AActor, A2AError } from "@/agents/a2a/a2a-base";
@@ -7,6 +8,8 @@ import {
   A2AProtocolGetTaskRequestSchema,
   type A2AProtocolSendMessageRequest,
   A2AProtocolSendMessageRequestSchema,
+  type A2AProtocolSendMessageResponse,
+  type A2AProtocolStreamResponse,
 } from "@/agents/a2a/a2a-protocol";
 import config from "@/config";
 import { AgentModel } from "@/models";
@@ -69,6 +72,8 @@ const A2AJsonRpcResponseSchema = z.object({
     })
     .optional(),
 });
+
+const A2AEventStreamResponseSchema = z.string();
 
 const a2aRoutes: FastifyPluginAsyncZod = async (fastify) => {
   const { endpoint } = config.a2aV2Gateway;
@@ -153,7 +158,7 @@ const a2aRoutes: FastifyPluginAsyncZod = async (fastify) => {
           },
         ],
         capabilities: {
-          streaming: false,
+          streaming: true,
           pushNotifications: false,
           stateTransitionHistory: false,
         },
@@ -175,7 +180,10 @@ const a2aRoutes: FastifyPluginAsyncZod = async (fastify) => {
         }),
         body: A2AJsonRpcRequestSchema,
         response: {
-          200: A2AJsonRpcResponseSchema,
+          200: z.union([
+            A2AJsonRpcResponseSchema,
+            A2AEventStreamResponseSchema,
+          ]),
         },
       },
     },
@@ -197,6 +205,27 @@ const a2aRoutes: FastifyPluginAsyncZod = async (fastify) => {
         });
       }
 
+      if (request.body.method === "SendStreamingMessage") {
+        try {
+          const results = await router.streamRequest(
+            agentId,
+            token,
+            request.body,
+          );
+          reply.hijack();
+          reply.raw.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+          reply.raw.write(formatJsonRpcSse(id, results));
+          reply.raw.end();
+          return reply;
+        } catch (error) {
+          return sendJsonRpcError(reply, id, error);
+        }
+      }
+
       try {
         const result = await router.request(agentId, token, request.body);
         return reply.send({
@@ -205,41 +234,7 @@ const a2aRoutes: FastifyPluginAsyncZod = async (fastify) => {
           result,
         });
       } catch (error) {
-        if (error instanceof A2AV2RouterError || error instanceof A2AError) {
-          return reply.send({
-            jsonrpc: "2.0" as const,
-            id,
-            error: {
-              code: error.code,
-              message: error.message,
-            },
-          });
-        }
-
-        if (error instanceof z.ZodError) {
-          return reply.send({
-            jsonrpc: "2.0" as const,
-            id,
-            error: {
-              code: -32600,
-              message: "Invalid Request",
-              data: z.treeifyError(error),
-            },
-          });
-        }
-
-        // For unexpected errors, return a generic JSON-RPC error
-        return reply.send({
-          jsonrpc: "2.0" as const,
-          id: request.body.id,
-          error: {
-            code: -32603,
-            message: "Internal error",
-            data: {
-              reason: error instanceof Error ? error.message : String(error),
-            },
-          },
-        });
+        return sendJsonRpcError(reply, id, error);
       }
     },
   );
@@ -286,6 +281,85 @@ class A2AV2RouterError extends Error {
   }
 }
 
+function sendJsonRpcError(
+  reply: FastifyReply,
+  id: string | number,
+  error: unknown,
+) {
+  if (error instanceof A2AV2RouterError || error instanceof A2AError) {
+    return reply.send({
+      jsonrpc: "2.0" as const,
+      id,
+      error: {
+        code: error.code,
+        message: error.message,
+      },
+    });
+  }
+
+  if (error instanceof z.ZodError) {
+    return reply.send({
+      jsonrpc: "2.0" as const,
+      id,
+      error: {
+        code: -32600,
+        message: "Invalid Request",
+        data: z.treeifyError(error),
+      },
+    });
+  }
+
+  return reply.send({
+    jsonrpc: "2.0" as const,
+    id,
+    error: {
+      code: -32603,
+      message: "Internal error",
+      data: {
+        reason: error instanceof Error ? error.message : String(error),
+      },
+    },
+  });
+}
+
+function formatJsonRpcSse(
+  id: string | number,
+  results: A2AProtocolStreamResponse[],
+): string {
+  return results
+    .map((result) =>
+      `data: ${JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        result,
+      })}\n\n`,
+    )
+    .join("");
+}
+
+function streamResponsesFromSendMessageResult(
+  result: A2AProtocolSendMessageResponse,
+): A2AProtocolStreamResponse[] {
+  if (result.task) {
+    return [
+      {
+        statusUpdate: {
+          taskId: result.task.id,
+          contextId: result.task.contextId,
+          status: result.task.status,
+          metadata: result.task.metadata,
+        },
+      },
+    ];
+  }
+
+  if (result.message) {
+    return [{ message: result.message }];
+  }
+
+  return [];
+}
+
 type A2ARouteFunc = (params: {
   actor: A2AActor;
   agentId: string;
@@ -309,6 +383,28 @@ class A2AV2Router {
     schema.parse(params);
 
     return await func({ actor, agentId: agent.id, request: params });
+  }
+
+  async streamRequest(
+    agentId: string,
+    token: string,
+    request: unknown,
+  ): Promise<A2AProtocolStreamResponse[]> {
+    const { method, params } = A2AJsonRpcRequestSchema.parse(request);
+    if (method !== "SendStreamingMessage") {
+      throw new A2AV2RouterError(A2AV2RouterErrorKind.MethodNotFound);
+    }
+
+    const agent = await this.getAgentById(agentId);
+    const actor = await this.resolveActor(agentId, token);
+    const parsedRequest = A2AProtocolSendMessageRequestSchema.parse(params);
+    const result = await this.manager.sendMessage({
+      actor,
+      agentId: agent.id,
+      request: parsedRequest,
+    });
+
+    return streamResponsesFromSendMessageResult(result);
   }
 
   private getRouteForMethod(method: string) {
